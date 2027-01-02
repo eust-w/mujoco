@@ -2043,10 +2043,10 @@ static void polishFlexSeed(const mjModel* m, const mjData* d, const SdfGeom* sg,
 }
 
 
-// push contact seeds for a segment of given radius (endpoints a, b in SDF local frame)
-static int evalSegment(const mjModel* m, const mjData* d, const SdfGeom* sg,
-                       const mjtNum a[3], const mjtNum b[3], mjtNum radius, int elem_idx,
-                       mjtNum margin, SdfSeedBuf* buf) {
+// collide a segment of given radius (endpoints a, b in SDF local frame), return up to 3 contacts
+static int collideSegment(const mjModel* m, const mjData* d, const SdfGeom* sg,
+                          const mjtNum a[3], const mjtNum b[3], mjtNum radius, mjtNum margin,
+                          mjPreContact* con) {
   mjtNum ab[3], t[3] = {0, 1, 0.5}, dist[3];
   mju_sub3(ab, b, a);
   mjtNum length = mju_norm3(ab), cutoff = radius + margin;
@@ -2095,26 +2095,23 @@ static int evalSegment(const mjModel* m, const mjData* d, const SdfGeom* sg,
     sdfGeomGrad(g, m, d, sg, x);
     if (!isValidVec3(g) || mju_normalize3(g) < mjMINVAL) continue;
 
-    // contact is between the SDF and the surface of the capsule around the segment
-    mji_addToScl3(x, g, -radius);
-    SdfSeed sc;
-    setSeedContact(&sc, sg, x, g, dist[i] - radius, 1);
-    mju_copy3(sc.x_src, x);
-    mju_zero3(sc.n_src);
-    sc.h_local = 0;
-    sc.side = 0;
-    sc.elem = elem_idx;
-    pushSeed(buf, &sc);
+    // contact is midway between the SDF and the surface of the capsule around the segment
+    con[cnt].dist = dist[i] - radius;
+    mji_addToScl3(x, g, -(radius + (mjtNum)0.5*con[cnt].dist));
+    mji_mulMatVec3(con[cnt].pos, sg->mat, x);
+    mju_addTo3(con[cnt].pos, sg->pos);
+    mji_mulMatVec3(con[cnt].normal, sg->mat, g);
+    mju_zero3(con[cnt].tangent);
     cnt++;
   }
   return cnt;
 }
 
 
-// seed a dim-1 flex element against SDF geom sg: capsule, or the 4 long edges of a box-section rod
-static int evalFlexRod(const mjModel* m, const mjData* d, const SdfGeom* sg,
-                       const mjtNum* vertxpos, int g, int f, int elem_idx, mjtNum margin,
-                       SdfSeedBuf* buf) {
+// collide a dim-1 flex element with SDF geom sg: capsule, or the 4 long edges of a box-section rod
+static int collideFlexRod(const mjModel* m, const mjData* d, const SdfGeom* sg,
+                          const mjtNum* vertxpos, int g, int f, int elem_idx, mjtNum margin,
+                          mjPreContact* con) {
   // skip if element has a vertex on the same body as geom
   const int* edata = m->flex_elem + m->flex_elemdataadr[f] + 2*elem_idx;
   const int* bdata = m->flex_vertbodyid + m->flex_vertadr[f];
@@ -2130,7 +2127,7 @@ static int evalFlexRod(const mjModel* m, const mjData* d, const SdfGeom* sg,
       mju_sub3(dp, vertxpos + 3*edata[i], sg->pos);
       mji_mulMatTVec3(v[i], sg->mat, dp);
     }
-    return evalSegment(m, d, sg, v[0], v[1], m->flex_radius[f], elem_idx, margin, buf);
+    return collideSegment(m, d, sg, v[0], v[1], m->flex_radius[f], margin, con);
   }
 
   int cnt = 0;
@@ -2145,7 +2142,7 @@ static int evalFlexRod(const mjModel* m, const mjData* d, const SdfGeom* sg,
       mju_subFrom3(dp, sg->pos);
       mji_mulMatTVec3(v[i], sg->mat, dp);
     }
-    cnt += evalSegment(m, d, sg, v[0], v[1], 0, elem_idx, margin, buf);
+    cnt += collideSegment(m, d, sg, v[0], v[1], 0, margin, con + cnt);
   }
   return cnt;
 }
@@ -2207,6 +2204,16 @@ int mjc_FlexSDF(const mjModel* m, mjData* d, mjPreContact* con, int* elem,
     return cnt;
   }
 
+  // 1D rope or rod: up to 3 contacts per element, or 12 for box sections (no mjMAXCONPAIR cap)
+  if (dim == 1) {
+    int cnt = 0;
+    for (int e = 0; e < m->flex_elemnum[f]; e++) {
+      int n = collideFlexRod(m, d, &sg, vertxpos, g, f, e, margin, con + cnt);
+      for (int i = 0; i < n; i++) elem[cnt++] = e;
+    }
+    return cnt;
+  }
+
   const int bvhadr = m->flex_bvhadr[f];
 
   // estimate flex bounding radius so fine cloths on large SDFs keep an appropriate merge radius
@@ -2251,11 +2258,7 @@ int mjc_FlexSDF(const mjModel* m, mjData* d, mjPreContact* con, int* elem,
 
   if (bvhadr < 0) {
     for (int e = 0; e < m->flex_elemnum[f]; e++) {
-      if (dim == 1) {
-        evalFlexRod(m, d, &sg, vertxpos, g, f, e, margin, &buf);
-      } else {
-        evalFlexElem(m, d, &sg, vertxpos, f, dim, e, r_ref, margin, n_polish, &buf);
-      }
+      evalFlexElem(m, d, &sg, vertxpos, f, dim, e, r_ref, margin, n_polish, &buf);
     }
   } else {
     mjtNum world_pos[3] = {0, 0, 0}, world_mat[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
@@ -2273,10 +2276,8 @@ int mjc_FlexSDF(const mjModel* m, mjData* d, mjPreContact* con, int* elem,
       int u = stk[--sp];
       if (!boxCullOverlaps(&cull, bvh + 6*u)) continue;
       if (elemid[u] >= 0) {
-        int active = (dim == 1)
-                         ? evalFlexRod(m, d, &sg, vertxpos, g, f, elemid[u], margin, &buf)
-                         : evalFlexElem(m, d, &sg, vertxpos, f, dim, elemid[u],
-                                        r_ref, margin, n_polish, &buf);
+        int active = evalFlexElem(m, d, &sg, vertxpos, f, dim, elemid[u],
+                                  r_ref, margin, n_polish, &buf);
         if (bvh_active && active) bvh_active[u] = true;
         continue;
       }
@@ -2297,12 +2298,7 @@ int mjc_FlexSDF(const mjModel* m, mjData* d, mjPreContact* con, int* elem,
     if (w_tan < mjMAXVAL) {
       r_merge = mju_max(tol, mju_min(r_merge, (mjtNum)0.8 * w_tan));
     }
-    // keep contacts on opposite edges of a box-section rod
-    mjtNum box[2];
-    if (dim == 1 && mj_rodBoxSize(m, f, box)) {
-      r_merge = mju_max(tol, mju_min(r_merge, box[1]));
-    }
-    if (dim == 1 || n_polish <= 0) {
+    if (n_polish <= 0) {
       ncon = reduceAndEmit(con, elem, raw, buf.count, margin, tol, r_merge, mjMAXCONPAIR);
     } else {
       int ncand = selectPolishCandidates(raw, buf.count, margin, r_merge, mjMAXCONPAIR, cand);

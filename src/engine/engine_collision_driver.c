@@ -3374,6 +3374,9 @@ static inline int pairMaxContact(const mjModel* m, const mjcPair* pair, int user
       if (m->geom_type[g] == mjGEOM_SDF && m->flex_dim[f] == 0) {
         return m->flex_elemnum[f];
       }
+      if (m->geom_type[g] == mjGEOM_SDF && m->flex_dim[f] == 1) {
+        return m->flex_elemnum[f] * (mj_rodBoxSize(m, f, NULL) ? 12 : 3);
+      }
       return mjMAXCONPAIR;
     }
 

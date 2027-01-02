@@ -1191,6 +1191,45 @@ TEST_F(SdfTest, FlexDim1ContactMatchesNative) {
   }
 }
 
+TEST_F(SdfTest, FlexDim1LongRestsOnSdf) {
+  // 200 vertices at 1 cm: more contacts than mjMAXCONPAIR, and closer together
+  // than the distance at which other SDF pairs merge them
+  static constexpr char kCable[] = R"(
+      <edge equality="true"/>
+    </flexcomp>)";
+  static constexpr char kRod[] = R"(
+      <elasticity young="1e6" damping="0.01"/>
+    </flexcomp>)";
+  static constexpr char kBoxRod[] = R"(
+      <elasticity young="1e6" damping="0.01" section="box"
+                  sectionsize=".01 .005"/>
+    </flexcomp>)";
+  for (const char* flex : {kCable, kRod, kBoxRod}) {
+    std::string xml = std::string(R"(<mujoco>
+      <option timestep="0.002" integrator="discrete"/>
+      <size memory="100M"/>
+      <asset>
+        <mesh name="table" vertex="-1.2 -.2 -.1  1.2 -.2 -.1  1.2 .2 -.1  -1.2 .2 -.1
+                                   -1.2 -.2  0   1.2 -.2  0   1.2 .2  0   -1.2 .2  0"/>
+      </asset>
+      <worldbody>
+        <geom type="sdf" mesh="table"/>
+        <flexcomp name="rod" type="grid" count="200 1 1" spacing=".01 .01 .01"
+                  pos="0 0 .006" dim="1" mass=".5" radius=".005">)") + flex +
+                      "</worldbody></mujoco>";
+    SCOPED_TRACE(xml);
+    char error[1024];
+    MjModelPtr m = LoadModelFromString(xml.c_str(), error, sizeof(error));
+    ASSERT_THAT(m.get(), NotNull()) << error;
+    MjDataPtr d = MakeData(m);
+    for (int i = 0; i < 200; i++) mj_step(m.get(), d.get());
+    EXPECT_GT(d->ncon, mjMAXCONPAIR);
+    for (int v = 0; v < m->flex_vertnum[0]; v++) {
+      EXPECT_NEAR(d->flexvert_xpos[3*v + 2], 0.005, 0.002);
+    }
+  }
+}
+
 TEST_F(SdfTest, FlexDim1AttachedToSdfBody) {
   // the segment attached to the SDF body does not collide with it
   static constexpr char kXml[] = R"(<mujoco>
